@@ -118,7 +118,13 @@ class FoundationModelsWrapper: @unchecked Sendable {
         case "generateText":
             return try await generateText(parameters: command.parameters)
         case "generateStream":
-            return try await generateStream(parameters: command.parameters)
+            return try await generateStream(parameters: command.parameters) { delta in
+                AppleFoundationModelsWrapperMain.printCompactResponse(Self.chunkResponse(delta))
+                // stdout is block-buffered when it is a pipe
+                fflush(stdout)
+            }
+        case "availability":
+            return availability(parameters: command.parameters)
         case "prewarm":
             return try await prewarm(parameters: command.parameters)
         case "prewarmWithPrefix":
@@ -130,6 +136,45 @@ class FoundationModelsWrapper: @unchecked Sendable {
                 error: "Unknown action: \(command.action)"
             )
         }
+    }
+
+    static func chunkResponse(_ delta: String) -> CommandResponse {
+        CommandResponse(success: true, data: AnyCodable(["chunk": delta, "done": false]), error: nil)
+    }
+
+    private func makeModel(_ parameters: [String: AnyCodable]?) -> SystemLanguageModel {
+        if parameters?["useCase"]?.value as? String == "contentTagging" {
+            return SystemLanguageModel(useCase: .contentTagging)
+        }
+        return SystemLanguageModel.default
+    }
+
+    private func makeOptions(_ params: [String: AnyCodable]) -> GenerationOptions {
+        // A whole JSON number (0, 1, 2) decodes as Int, not Double
+        let temperatureValue = params["temperature"]?.value
+        let temperature = (temperatureValue as? Int).map(Double.init) ?? temperatureValue as? Double
+        // "random" is the framework default, so only "greedy" needs setting
+        let greedy = params["sampling"]?.value as? String == "greedy"
+        return GenerationOptions(
+            sampling: greedy ? .greedy : nil,
+            temperature: temperature,
+            maximumResponseTokens: params["maxTokens"]?.value as? Int
+        )
+    }
+
+    private func availability(parameters: [String: AnyCodable]?) -> CommandResponse {
+        let value: String
+        switch makeModel(parameters).availability {
+        case .available:
+            value = "available"
+        case .unavailable(.deviceNotEligible):
+            value = "deviceNotEligible"
+        case .unavailable(.appleIntelligenceNotEnabled):
+            value = "appleIntelligenceNotEnabled"
+        default:
+            value = "modelNotReady"
+        }
+        return CommandResponse(success: true, data: AnyCodable(["availability": value]), error: nil)
     }
 
     private func listAvailableModels() async throws -> CommandResponse {
@@ -157,11 +202,7 @@ class FoundationModelsWrapper: @unchecked Sendable {
             return CommandResponse(success: false, data: nil, error: "Missing 'prompt' parameter")
         }
 
-        let maxTokens = params["maxTokens"]?.value as? Int
-        let temperature = params["temperature"]?.value as? Double
-
-        // Get the default model
-        let model = SystemLanguageModel.default
+        let model = makeModel(params)
 
         // Check availability
         guard model.isAvailable else {
@@ -175,23 +216,8 @@ class FoundationModelsWrapper: @unchecked Sendable {
         // Create a session with the model
         let session = LanguageModelSession(model: model)
 
-        // Generate text with options if provided
-        let content: String
-        if maxTokens != nil || temperature != nil {
-            // Build generation options
-            var opts = GenerationOptions()
-            if let temp = temperature {
-                opts.temperature = temp
-            }
-            if let tokens = maxTokens {
-                opts.maximumResponseTokens = tokens
-            }
-            let modelResponse = try await session.respond(to: promptValue, options: opts)
-            content = modelResponse.content
-        } else {
-            let modelResponse = try await session.respond(to: promptValue)
-            content = modelResponse.content
-        }
+        let modelResponse = try await session.respond(to: promptValue, options: makeOptions(params))
+        let content = modelResponse.content
 
         return CommandResponse(
             success: true,
@@ -203,7 +229,10 @@ class FoundationModelsWrapper: @unchecked Sendable {
         )
     }
 
-    func generateStream(parameters: [String: AnyCodable]?) async throws -> CommandResponse {
+    func generateStream(
+        parameters: [String: AnyCodable]?,
+        emit: @Sendable (String) -> Void
+    ) async throws -> CommandResponse {
         guard let params = parameters else {
             return CommandResponse(success: false, data: nil, error: "Missing parameters")
         }
@@ -212,11 +241,7 @@ class FoundationModelsWrapper: @unchecked Sendable {
             return CommandResponse(success: false, data: nil, error: "Missing 'prompt' parameter")
         }
 
-        let maxTokens = params["maxTokens"]?.value as? Int
-        let temperature = params["temperature"]?.value as? Double
-
-        // Get the default model
-        let model = SystemLanguageModel.default
+        let model = makeModel(params)
 
         // Check availability
         guard model.isAvailable else {
@@ -230,24 +255,15 @@ class FoundationModelsWrapper: @unchecked Sendable {
         // Create a session with the model
         let session = LanguageModelSession(model: model)
 
-        // Build generation options if provided
-        var opts = GenerationOptions()
-        if let temp = temperature {
-            opts.temperature = temp
-        }
-        if let tokens = maxTokens {
-            opts.maximumResponseTokens = tokens
-        }
-
         // Stream the response
-        let stream = session.streamResponse(to: promptValue)
+        let stream = session.streamResponse(to: promptValue, options: makeOptions(params))
 
         // IMPLEMENTATION NOTE: Apple's streaming API returns snapshots (cumulative content),
         // not deltas. We calculate deltas here to provide incremental chunks to TypeScript.
         // This matches the expected streaming behavior where consumers receive only new content.
         var previousContent = ""
 
-        // Output each chunk as a separate JSON line (single-line JSON for easy parsing)
+        // Hand each delta to the caller (stdout line, or socket message)
         for try await snapshot in stream {
             // Calculate the delta (new content since last snapshot)
             let currentContent = snapshot.content
@@ -261,12 +277,7 @@ class FoundationModelsWrapper: @unchecked Sendable {
 
             // Only output if there's new content
             if !delta.isEmpty {
-                let chunkResponse = CommandResponse(
-                    success: true,
-                    data: AnyCodable(["chunk": delta, "done": false]),
-                    error: nil
-                )
-                AppleFoundationModelsWrapperMain.printCompactResponse(chunkResponse)
+                emit(delta)
             }
 
             previousContent = currentContent
@@ -278,15 +289,11 @@ class FoundationModelsWrapper: @unchecked Sendable {
             data: AnyCodable(["chunk": "", "done": true]),
             error: nil
         )
-        AppleFoundationModelsWrapperMain.printCompactResponse(finalResponse)
-
-        // Return success (won't be printed since we already sent chunks)
         return finalResponse
     }
 
     func prewarm(parameters: [String: AnyCodable]?) async throws -> CommandResponse {
-        // Get the default model
-        let model = SystemLanguageModel.default
+        let model = makeModel(parameters)
 
         // Check availability
         guard model.isAvailable else {
@@ -319,8 +326,7 @@ class FoundationModelsWrapper: @unchecked Sendable {
             return CommandResponse(success: false, data: nil, error: "Missing 'prefix' parameter")
         }
 
-        // Get the default model
-        let model = SystemLanguageModel.default
+        let model = makeModel(parameters)
 
         // Check availability
         guard model.isAvailable else {
@@ -448,7 +454,8 @@ actor PersistentServer {
         flags &= ~O_NONBLOCK
         _ = fcntl(socket, F_SETFL, flags)
 
-        var buffer = ""
+        // Buffer bytes and decode whole lines: a read can end inside a UTF-8 character
+        var buffer = [UInt8]()
         let bufferSize = 4096
         var readBuffer = [UInt8](repeating: 0, count: bufferSize)
 
@@ -461,21 +468,19 @@ actor PersistentServer {
                 } else {
                     fputs("[Server] Read error: \(String(cString: strerror(errno)))\n", stderr)
                 }
+                // The server belongs to this one client, so clean up and stop
                 close(socket)
-                return
+                unlink(socketPath)
+                exit(0)
             }
 
-            guard let chunk = String(bytes: readBuffer[0..<bytesRead], encoding: .utf8) else {
-                continue
-            }
-
-            buffer += chunk
+            buffer.append(contentsOf: readBuffer[0..<bytesRead])
 
             // Process complete lines (JSON-RPC messages end with \n)
-            let lines = buffer.components(separatedBy: "\n")
-            buffer = lines.last ?? ""
+            while let newline = buffer.firstIndex(of: UInt8(ascii: "\n")) {
+                let line = String(decoding: buffer[..<newline], as: UTF8.self)
+                buffer.removeSubrange(...newline)
 
-            for line in lines.dropLast() {
                 guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
                 await handleMessage(line, socket: socket)
             }
@@ -532,15 +537,22 @@ actor PersistentServer {
         }
     }
 
+    private func reply(_ response: CommandResponse, id: String?, socket: Int32) {
+        if response.success {
+            sendResponse(JSONRPCResponse(id: id, result: response.data ?? AnyCodable([:])), socket: socket)
+        } else {
+            sendResponse(JSONRPCResponse(
+                id: id,
+                error: JSONRPCError(code: -32603, message: response.error ?? "Unknown error")
+            ), socket: socket)
+        }
+    }
+
     private func handleGenerateText(_ request: JSONRPCRequest, socket: Int32) async {
         do {
             let params = request.params?.value as? [String: Any] ?? [:]
             let response = try await wrapper.generateText(parameters: params.mapValues { AnyCodable($0) })
-
-            sendResponse(JSONRPCResponse(
-                id: request.id,
-                result: response.data ?? AnyCodable([:])
-            ), socket: socket)
+            reply(response, id: request.id, socket: socket)
         } catch {
             sendResponse(JSONRPCResponse(
                 id: request.id,
@@ -553,20 +565,16 @@ actor PersistentServer {
         // Streaming via JSON-RPC - send multiple responses with same ID
         do {
             let params = request.params?.value as? [String: Any] ?? [:]
-
-            // Convert to parameters for generateStream
-            let swiftParams: [String: AnyCodable] = params.mapValues { AnyCodable($0) }
-
-            // Note: This is a simplified version - full streaming implementation
-            // would need to properly handle the ResponseStream
-            let response = try await wrapper.generateStream(parameters: swiftParams)
-
-            // For now, send the complete response
-            // TODO: Implement true streaming with chunks
-            sendResponse(JSONRPCResponse(
-                id: request.id,
-                result: response.data ?? AnyCodable([:])
-            ), socket: socket)
+            let id = request.id
+            let response = try await wrapper.generateStream(
+                parameters: params.mapValues { AnyCodable($0) }
+            ) { delta in
+                self.sendResponse(JSONRPCResponse(
+                    id: id,
+                    result: FoundationModelsWrapper.chunkResponse(delta).data ?? AnyCodable([:])
+                ), socket: socket)
+            }
+            reply(response, id: id, socket: socket)
         } catch {
             sendResponse(JSONRPCResponse(
                 id: request.id,
@@ -579,11 +587,7 @@ actor PersistentServer {
         do {
             let params = request.params?.value as? [String: Any] ?? [:]
             let response = try await wrapper.prewarm(parameters: params.mapValues { AnyCodable($0) })
-
-            sendResponse(JSONRPCResponse(
-                id: request.id,
-                result: response.data ?? AnyCodable([:])
-            ), socket: socket)
+            reply(response, id: request.id, socket: socket)
         } catch {
             sendResponse(JSONRPCResponse(
                 id: request.id,
@@ -596,11 +600,7 @@ actor PersistentServer {
         do {
             let params = request.params?.value as? [String: Any] ?? [:]
             let response = try await wrapper.prewarmWithPrefix(parameters: params.mapValues { AnyCodable($0) })
-
-            sendResponse(JSONRPCResponse(
-                id: request.id,
-                result: response.data ?? AnyCodable([:])
-            ), socket: socket)
+            reply(response, id: request.id, socket: socket)
         } catch {
             sendResponse(JSONRPCResponse(
                 id: request.id,
@@ -630,7 +630,7 @@ actor PersistentServer {
         return "Tool result placeholder"
     }
 
-    private func sendMessage<T: Encodable>(_ message: T, socket: Int32) {
+    private nonisolated func sendMessage<T: Encodable>(_ message: T, socket: Int32) {
         do {
             let encoder = JSONEncoder()
             var data = try encoder.encode(message)
@@ -647,7 +647,7 @@ actor PersistentServer {
         }
     }
 
-    private func sendResponse(_ response: JSONRPCResponse, socket: Int32) {
+    private nonisolated func sendResponse(_ response: JSONRPCResponse, socket: Int32) {
         sendMessage(response, socket: socket)
     }
 
@@ -704,8 +704,10 @@ struct AppleFoundationModelsWrapperMain {
                 let data = line.data(using: .utf8)!
                 let command = try JSONDecoder().decode(Command.self, from: data)
                 let response = try await wrapper.handleCommand(command)
-                // Don't print response for streaming - it's already been printed
-                if command.action != "generateStream" {
+                if command.action == "generateStream" {
+                    // Chunks are already out; this is the done marker or the failure
+                    printCompactResponse(response)
+                } else {
                     printResponse(response)
                 }
             } catch {
@@ -728,6 +730,9 @@ struct AppleFoundationModelsWrapperMain {
         do {
             let server = PersistentServer(socketPath: socketPath)
             try await server.start()
+
+            // A write to a departed client must not kill the server before cleanup
+            signal(SIGPIPE, SIG_IGN)
 
             // Setup signal handling for graceful shutdown
             signal(SIGTERM) { _ in
@@ -781,6 +786,7 @@ struct AppleFoundationModelsWrapperMain {
 
     static func printError(_ message: String) {
         let response = CommandResponse(success: false, data: nil, error: message)
-        printResponse(response)
+        // One line, so the streaming reader can parse it too
+        printCompactResponse(response)
     }
 }

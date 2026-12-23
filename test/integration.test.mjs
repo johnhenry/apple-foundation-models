@@ -179,3 +179,44 @@ test('Transcript entries have correct types', { skip: SKIP_INTEGRATION }, async 
   assert.ok(transcript[1].content, 'Prompt entry should have content');
   assert.ok(transcript[2].content, 'Response entry should have content');
 });
+
+test('a whole-number temperature is applied', { skip: SKIP_INTEGRATION }, async () => {
+  const prompt = 'Invent one fantasy character name. Reply with the name only.';
+  const replies = [];
+  for (let i = 0; i < 3; i++) {
+    replies.push((await new LanguageModelSession().respond(prompt, { temperature: 0 })).content);
+  }
+  assert.strictEqual(new Set(replies).size, 1, replies.join(' | '));
+});
+
+test('greedy sampling is applied', { skip: SKIP_INTEGRATION }, async () => {
+  const prompt = 'Invent one fantasy character name. Reply with the name only.';
+  const options = { sampling: SamplingMode.Greedy, temperature: 1.9 };
+  const replies = [];
+  for (let i = 0; i < 3; i++) {
+    replies.push((await new LanguageModelSession().respond(prompt, options)).content);
+  }
+  assert.strictEqual(new Set(replies).size, 1, replies.join(' | '));
+});
+
+test('chunks arrive while the model is still generating', { skip: SKIP_INTEGRATION }, async () => {
+  const started = Date.now();
+  let first;
+  for await (const _ of new LanguageModelSession().streamResponse('Write a 300 word story about a fox.')) {
+    first ??= Date.now() - started;
+  }
+  const total = Date.now() - started;
+  assert.ok(first < total * 0.75, `first chunk after ${first}ms of ${total}ms`);
+});
+
+test('a session with tools streams its response', { skip: SKIP_INTEGRATION }, async () => {
+  const tool = { name: 'noop', description: 'does nothing', call: async () => ({ value: '' }) };
+  const session = new LanguageModelSession(undefined, undefined, [tool]);
+  try {
+    let text = '';
+    for await (const chunk of session.streamResponse('Say hi')) text += chunk;
+    assert.ok(text.length > 0, 'the stream yielded nothing');
+  } finally {
+    await session.close();
+  }
+});

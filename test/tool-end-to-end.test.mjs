@@ -291,4 +291,23 @@ describe('Tool Execution - Performance', { skip: SKIP_INTEGRATION }, () => {
 
     await session.close();
   });
+
+  // Registered tools are not yet handed to the model (see README, Limitations)
+  it('runs a registered tool', { todo: 'tool calling is not implemented' }, async () => {
+    let calls = 0;
+    const session = new LanguageModelSession(undefined, undefined, [{
+      name: 'getWeather',
+      description: 'Get current weather for a city',
+      async call() {
+        calls++;
+        return new ToolOutput('sunny');
+      }
+    }]);
+    try {
+      await session.respond("What's the weather in Boston? Use the getWeather tool.");
+      assert.ok(calls > 0, 'the tool was never called');
+    } finally {
+      await session.close();
+    }
+  });
 });

@@ -96,8 +96,12 @@ export class PersistentServerExecutor implements Executor {
 
     // Spawn server process
     this.serverProcess = spawn(serverPath, ['--persistent-server', '--socket', this.socketPath], {
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', 'ignore', 'pipe'],
     });
+    // An idle server must not keep Node running if close() is never called;
+    // the server exits by itself when its client goes away
+    this.serverProcess.unref();
+    (this.serverProcess.stderr as net.Socket | null)?.unref();
 
     // Log server stderr for debugging
     if (this.serverProcess.stderr) {
@@ -141,11 +145,13 @@ export class PersistentServerExecutor implements Executor {
    */
   private async connectSocket(): Promise<void> {
     this.socket = net.createConnection(this.socketPath);
+    // Decode as a stream so a character split across two reads stays intact
+    this.socket.setEncoding('utf8');
 
     // Set up message handler
     let buffer = '';
     this.socket.on('data', (data) => {
-      buffer += data.toString();
+      buffer += data;
 
       // Process complete lines (JSON-RPC messages)
       const lines = buffer.split('\n');
@@ -177,6 +183,8 @@ export class PersistentServerExecutor implements Executor {
       this.socket!.once('connect', () => resolve());
       this.socket!.once('error', (err) => reject(err));
     });
+    // Pending requests hold their own timers, so the idle socket need not
+    this.socket.unref();
 
     // Send tool definitions to server
     await this.sendToolDefinitions();
@@ -208,12 +216,15 @@ export class PersistentServerExecutor implements Executor {
     if (message.id) {
       const handler = this.messageHandlers.get(message.id);
       if (handler) {
+        // A stream sends several messages with one id; keep its handler until the last
+        if (message.result?.done !== false) {
+          this.messageHandlers.delete(message.id);
+        }
         if (message.error) {
           handler({ error: message.error.message });
         } else {
           handler({ result: message.result });
         }
-        this.messageHandlers.delete(message.id);
       }
     }
   }
@@ -256,8 +267,11 @@ export class PersistentServerExecutor implements Executor {
     const id = randomUUID();
 
     return new Promise((resolve, reject) => {
+      let timeout: NodeJS.Timeout | undefined;
+
       // Register handler for response
       this.messageHandlers.set(id, (data) => {
+        clearTimeout(timeout);
         if (data.error) {
           reject(new Error(data.error));
         } else {
@@ -276,7 +290,7 @@ export class PersistentServerExecutor implements Executor {
       this.socket!.write(JSON.stringify(message) + '\n');
 
       // Timeout after 30s
-      setTimeout(() => {
+      timeout = setTimeout(() => {
         if (this.messageHandlers.has(id)) {
           this.messageHandlers.delete(id);
           reject(new Error('Request timeout'));
@@ -339,26 +353,25 @@ export class PersistentServerExecutor implements Executor {
 
     this.socket!.write(JSON.stringify(message) + '\n');
 
-    // Yield chunks as they arrive
-    while (!done) {
+    try {
+      // Yield chunks as they arrive
+      while (!done || chunks.length > 0) {
+        if (chunks.length > 0) {
+          yield chunks.shift()!;
+        } else if (!this.connected) {
+          throw new Error('Swift server connection closed during streaming');
+        } else {
+          // Small delay to avoid busy-waiting
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+      }
+
       if (error) {
         throw error;
       }
-
-      if (chunks.length > 0) {
-        yield chunks.shift()!;
-      } else {
-        // Small delay to avoid busy-waiting
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
+    } finally {
+      this.messageHandlers.delete(id);
     }
-
-    // Yield any remaining chunks
-    while (chunks.length > 0) {
-      yield chunks.shift()!;
-    }
-
-    this.messageHandlers.delete(id);
   }
 
   /**
@@ -377,12 +390,13 @@ export class PersistentServerExecutor implements Executor {
       this.serverProcess.kill('SIGTERM');
 
       // Wait for graceful shutdown with timeout
-      await Promise.race([
-        new Promise<void>((resolve) => {
-          this.serverProcess!.once('exit', () => resolve());
-        }),
-        new Promise<void>((resolve) => setTimeout(resolve, 2000)),
-      ]);
+      await new Promise<void>((resolve) => {
+        const timeout = setTimeout(resolve, 2000);
+        this.serverProcess!.once('exit', () => {
+          clearTimeout(timeout);
+          resolve();
+        });
+      });
 
       // Force kill if still alive
       if (this.serverProcess.exitCode === null) {
