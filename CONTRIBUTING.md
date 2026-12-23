@@ -5,10 +5,15 @@ Thank you for your interest in contributing! This document provides guidelines f
 ## Development Setup
 
 1. **Requirements**
-   - macOS 26.0 (Tahoe) or later
-   - Node.js 26.0.0 or later
-   - Swift 6.0 or later
-   - Xcode Command Line Tools
+   - macOS 26.0 (Tahoe) or later, on Apple Silicon. The package is macOS
+     only (`"os": ["darwin"]`): it does not install, build or test on Linux
+     or Windows
+   - Node.js 26.0.0 or later, and npm
+   - Swift 6.2 or later (`swift-tools-version: 6.2`), from Xcode 26 or its
+     Command Line Tools, with `swift` on `PATH`: `npm install` builds the
+     Swift wrapper in `postinstall`
+   - Apple Intelligence turned on, to run the integration tests. Without it,
+     use `NODE_TEST_SKIP_INTEGRATION=1 npm test`, as CI does
 
 2. **Clone and Install**
    ```bash
