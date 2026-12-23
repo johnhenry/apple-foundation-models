@@ -80,9 +80,10 @@ locally when you can (skip-integration is the CI-equivalent local run).
   package name needs to stay live on npm, not be unpublished, even after
   `npm deprecate`).
 - **Socket cleanup on tool-enabled sessions is easy to get wrong.** Always
-  `await session.close()` after a session created with tools — see
-  `SOCKET_CLEANUP_FIX.md` for the incident this fixed (leaked Unix sockets /
-  hung server processes) before assuming a new code path handles it.
+  `await session.close()` after a session created with tools. The server also
+  exits and removes its socket when its client disconnects, and the Node side
+  `unref`s it so an unclosed session does not keep the process alive; keep
+  both true for any new code path (`test/regressions.test.mjs`).
 
 ## Definition of done
 

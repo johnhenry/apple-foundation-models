@@ -497,6 +497,7 @@ for await (const chunk of stream) {
 
 **Parameters**:
 - `prompt: string` - The user's input text
+- `options?: GenerationOptions` - Generation configuration
 
 **Returns**: `AsyncIterableIterator<string>`
 

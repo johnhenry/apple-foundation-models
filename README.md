@@ -36,7 +36,7 @@ A TypeScript wrapper providing 1-to-1 API translation of Apple's [FoundationMode
 - 🎯 **1-to-1 API Translation**: Direct mapping from Swift to TypeScript/JavaScript
 - 📦 **Type-Safe**: Full TypeScript support with comprehensive type definitions
 - 🔄 **Instance & Session APIs**: Both single-generation and conversational interfaces
-- 🛠️ **Tool Support**: Complete tool/function calling support with automatic execution ✅
+- 🛠️ **Tool Interface**: Tools can be registered, but the model cannot call them yet (see [Tool Support](#tool-support))
 - 🚀 **Auto-Build**: Swift wrapper builds automatically during npm install
 - 🍎 **Native Performance**: Leverages Apple's on-device AI models
 - 🔒 **Privacy-First**: All processing happens on-device
@@ -73,15 +73,14 @@ const model = SystemLanguageModel.default;
 
 // Check availability
 if (!model.isAvailable) {
-  console.log('Model not available');
-  return;
+  console.log('Model not available:', model.availability);
+} else {
+  // Create session and generate
+  const session = new LanguageModelSession(model);
+  const response = await session.respond('Write a haiku about TypeScript');
+
+  console.log(response.content);
 }
-
-// Create session and generate
-const session = new LanguageModelSession(model);
-const response = await session.respond('Write a haiku about TypeScript');
-
-console.log(response.content);
 ```
 
 ### LanguageModelSession (Conversational API)
@@ -123,7 +122,7 @@ This library provides a 1-to-1 translation of Apple's FoundationModels API:
 | `model.isAvailable` | `model.isAvailable` (getter) |
 | `LanguageModelSession(model:)` | `new LanguageModelSession(model)` |
 | `session.respond(to:)` | `await session.respond(prompt)` |
-| `session.streamResponse(to:)` | `session.streamResponse(prompt)` |
+| `session.streamResponse(to:options:)` | `session.streamResponse(prompt, options)` |
 | `session.transcript` | `session.transcript` (getter) |
 | `session.isResponding` | `session.isResponding` (getter) |
 
@@ -157,52 +156,33 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed technical architecture.
 
 ## Tool Support
 
-**NEW**: Complete tool/function calling support with automatic execution!
+**Tool calling does not work yet.** A session accepts tools and runs through a
+persistent Swift server, but the tools are not handed to Apple's model, so their
+`call()` methods are never invoked.
 
 ```typescript
 import { LanguageModelSession, ToolOutput } from '@johnhenry/apple-foundation-models';
 
-// Define tools the model can use
 const weatherTool = {
   name: 'getWeather',
   description: 'Get current weather for a city',
   async call(args) {
-    const weather = await fetchWeatherAPI(args.city);
-    return new ToolOutput(weather);
+    return new ToolOutput(`Sunny in ${args.city}`);
   }
 };
 
-const calcTool = {
-  name: 'calculate',
-  description: 'Perform mathematical calculations',
-  async call(args) {
-    const result = eval(`${args.a} ${args.op} ${args.b}`);
-    return new ToolOutput(result);
-  }
-};
-
-// Create session with tools
 const session = new LanguageModelSession(
-  undefined,        // model (uses default)
-  undefined,        // guardrails
-  [weatherTool, calcTool]  // tools
+  undefined,     // model (uses default)
+  undefined,     // guardrails
+  [weatherTool]  // registered, not yet called by the model
 );
 
-// Model can now call tools automatically
-const response = await session.respond("What's 25 * 4?");
+const response = await session.respond("What's the weather in Boston?");
 console.log(response.content);
 
-// Important: Close session to cleanup server
+// Close the session to shut down its server
 await session.close();
 ```
-
-**Key Features**:
-- 🔧 Zero-config automatic tool execution
-- 🚀 Modal architecture - zero performance impact for sessions without tools
-- 🔒 Unix domain socket for secure bidirectional communication
-- 📝 Full TypeScript types for tool definitions
-
-See [IMPLEMENTATION_COMPLETE.md](IMPLEMENTATION_COMPLETE.md) for complete documentation.
 
 ## Examples
 
@@ -213,6 +193,8 @@ import { SystemLanguageModel, Availability }
   from '@johnhenry/apple-foundation-models';
 
 const model = SystemLanguageModel.default;
+// Each read asks the framework (it runs the Swift executable and blocks).
+// ModelNotReady is also reported if the executable cannot be run.
 const availability = model.availability;
 
 switch (availability) {
@@ -274,6 +256,11 @@ const options = {
 };
 
 const response = await session.respond('Write a creative poem', options);
+
+// streamResponse() takes the same options
+for await (const chunk of session.streamResponse('Write another', options)) {
+  process.stdout.write(chunk);
+}
 ```
 
 ## Documentation
@@ -281,7 +268,6 @@ const response = await session.respond('Write a creative poem', options);
 - [API Reference](API_REFERENCE.md) - Complete API with Swift ↔ JavaScript examples
 - [Architecture](ARCHITECTURE.md) - Technical implementation details
 - [Tool Execution Architecture](TOOL_EXECUTION_ARCHITECTURE.md) - Solutions for automatic tool execution
-- [Unix Socket Modal Design](UNIX_SOCKET_MODAL_DESIGN.md) - Recommended architecture with zero performance impact
 - [Contributing](CONTRIBUTING.md) - Development and contribution guide
 - [Changelog](CHANGELOG.md) - Version history
 
@@ -290,10 +276,8 @@ const response = await session.respond('Write a creative poem', options);
 - **Platform**: macOS 26.0+ (Tahoe) only, Apple Silicon (ARM64) only.
 - **Offline**: Requires internet for the initial on-device model download via
   Apple Intelligence; generation itself is fully on-device afterward.
-- **Tool Execution**: automatic tool/function-calling execution IS
-  implemented (see [IMPLEMENTATION_COMPLETE.md](IMPLEMENTATION_COMPLETE.md)
-  and `test/tool-end-to-end.test.mjs`) — an earlier version of this section
-  said otherwise; that was stale, not a current caveat.
+- **Tool Execution**: the model cannot call registered tools yet (see
+  [Tool Support](#tool-support)).
 
 ## Security model
 
@@ -311,9 +295,8 @@ is the one exception, and that is Apple's, not this package's).
   an HTTP request.
 - **The Unix domain socket used for tool-enabled sessions is local-only and
   per-session.** `PersistentServerExecutor` creates one socket file per
-  session (under the OS temp directory) and the Swift server shuts down and
-  removes it when the session is closed or the process receives SIGTERM
-  (see `SOCKET_CLEANUP_FIX.md`).
+  session (in `/tmp`), and the Swift server removes it and exits when the
+  session is closed or its Node process goes away.
 
 **What is still yours:**
 

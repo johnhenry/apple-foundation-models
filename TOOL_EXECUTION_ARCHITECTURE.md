@@ -641,8 +641,6 @@ class PersistentSwiftSession {
 
 ## Recommendation
 
-⚠️ **IMPORTANT: See [UNIX_SOCKET_MODAL_DESIGN.md](UNIX_SOCKET_MODAL_DESIGN.md) for detailed performance analysis and modal architecture design.**
-
 ### Updated Recommendation (After Performance Analysis)
 
 **Option 1B: Unix Socket + JSON-RPC with Modal Design** is now the recommended solution because:
