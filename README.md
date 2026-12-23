@@ -43,10 +43,22 @@ A TypeScript wrapper providing 1-to-1 API translation of Apple's [FoundationMode
 
 ## Requirements
 
-- **macOS**: 26.0 (Tahoe) or later
+**macOS only.** `package.json` declares `"os": ["darwin"]`, so `npm install`
+stops with `EBADPLATFORM` on Linux and Windows, and neither the build nor the
+tests run there.
+
+- **macOS**: 26.0 (Tahoe) or later. The Swift package's platform floor is
+  `.macOS(.v26)`, because the `FoundationModels` framework arrived with the
+  macOS 26 SDK
 - **Node.js**: 26.0.0+
-- **Swift**: 6.0+ (included with Xcode)
+- **Swift**: 6.2+ (`swift-tools-version: 6.2` in `swift/Package.swift`), from
+  Xcode 26 or its Command Line Tools. `swift` must be on `PATH` at install
+  time: the `postinstall` script runs `swift build -c release` and fails the
+  install with "Swift compiler not found" without it
 - **Architecture**: Apple Silicon (ARM64)
+- **Apple Intelligence** turned on, for anything that calls the model. The
+  integration tests need it; `NODE_TEST_SKIP_INTEGRATION=1 npm test` runs the
+  rest, which is what CI does on `macos-26`
 
 ## Installation
 
