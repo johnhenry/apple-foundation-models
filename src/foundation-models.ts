@@ -1,4 +1,4 @@
-import { executeSwiftCommand, executeSwiftStreamCommand } from './executor.js';
+import { executeSwiftCommand, executeSwiftCommandSync, executeSwiftStreamCommand } from './executor.js';
 import type { Executor } from './executor-interface.js';
 import { ProcessPerCallExecutor } from './executors/process-per-call.js';
 import { PersistentServerExecutor } from './executors/persistent-server.js';
@@ -81,13 +81,14 @@ export class SystemLanguageModel {
   constructor(id: string);
   
   constructor(idOrUseCase: string | UseCase) {
-    if (typeof idOrUseCase === 'string') {
+    // UseCase values are strings too, so test for them by value
+    if ((Object.values(UseCase) as string[]).includes(idOrUseCase)) {
+      // UseCase constructor (public API)
+      this.useCase = idOrUseCase as UseCase;
+      this.modelId = `useCase-${idOrUseCase}`;
+    } else {
       // String ID constructor (internal)
       this.modelId = idOrUseCase;
-    } else {
-      // UseCase constructor (public API)
-      this.useCase = idOrUseCase;
-      this.modelId = `useCase-${idOrUseCase}`;
     }
   }
 
@@ -103,9 +104,13 @@ export class SystemLanguageModel {
    * Maps to: SystemLanguageModel.availability (instance property in Swift)
    */
   get availability(): Availability {
-    // This would need to be implemented to actually check availability
-    // For now, return Available as a placeholder
-    return Availability.Available;
+    // Asks the framework on every access (it can change while Node runs), which
+    // runs the Swift executable and blocks until it answers.
+    const value = executeSwiftCommandSync<{ availability: Availability }>('availability', {
+      useCase: this.useCase,
+    })?.availability;
+    // Also the answer when the executable cannot be run
+    return value ?? Availability.ModelNotReady;
   }
 
   /**
@@ -146,6 +151,7 @@ export class SystemLanguageModel {
     }>('generateText', {
       prompt,
       modelId: this.modelId,
+      useCase: this.useCase,
       ...config,
     });
     
@@ -165,6 +171,7 @@ export class SystemLanguageModel {
     for await (const chunk of executeSwiftStreamCommand('generateStream', {
       prompt,
       modelId: this.modelId,
+      useCase: this.useCase,
       ...config,
     })) {
       yield chunk;
@@ -227,7 +234,7 @@ export class LanguageModelSession {
   private readonly instructions?: Instructions;
   private readonly executor: Executor;
   private transcriptHistory: TranscriptEntry[] = [];
-  private _isResponding: boolean = false;
+  private activeResponses = 0;
 
   /**
    * Create a new LanguageModelSession
@@ -303,7 +310,7 @@ export class LanguageModelSession {
    * Maps to: LanguageModelSession.isResponding (instance property in Swift)
    */
   get isResponding(): boolean {
-    return this._isResponding;
+    return this.activeResponses > 0;
   }
 
   /**
@@ -334,79 +341,93 @@ export class LanguageModelSession {
   async respond(prompt: string, options: GenerationOptions): Promise<Response<string>>;
   
   async respond(prompt: string, options?: GenerationOptions): Promise<Response<string>> {
-    this._isResponding = true;
+    this.activeResponses++;
+    // Add prompt to transcript
+    const promptEntry: TranscriptEntry = { type: 'prompt', content: prompt };
+    this.transcriptHistory.push(promptEntry);
 
     try {
-      // Add prompt to transcript
-      this.transcriptHistory.push({
-        type: 'prompt',
-        content: prompt,
-      });
-
       // Build context from transcript
       const contextPrompt = this.buildContextPrompt();
 
       // Execute via selected executor (modal: ProcessPerCall or PersistentServer)
-      const data = await this.executor.execute<{ text?: string; content?: string }>('generateText', {
-        prompt: contextPrompt,
-        maxTokens: options?.maximumResponseTokens,
-        temperature: options?.temperature,
-        sampling: options?.sampling,
-      });
+      const data = await this.executor.execute<{ text?: string; content?: string }>(
+        'generateText',
+        this.generationParameters(contextPrompt, options)
+      );
 
       // Swift wrapper returns 'text', but accept 'content' for backward compatibility
       const responseText = data.text || data.content || '';
 
-      // Add response to transcript
-      this.transcriptHistory.push({
-        type: 'response',
-        content: responseText,
-      });
+      this.addResponse(promptEntry, responseText);
 
       return {
         content: responseText,
         transcriptEntries: [...this.transcriptHistory],
       };
+    } catch (error) {
+      this.removeEntry(promptEntry);
+      throw error;
     } finally {
-      this._isResponding = false;
+      this.activeResponses--;
     }
   }
 
   /**
    * Stream the model's response incrementally
-   * Maps to: LanguageModelSession.streamResponse(to:) in Swift
+   * Maps to: LanguageModelSession.streamResponse(to:options:) in Swift
    *
    * @param prompt - The text prompt to send
+   * @param options - Configuration for generation behavior
    * @returns AsyncIterable that yields text chunks
    */
-  async *streamResponse(prompt: string): AsyncIterableIterator<string> {
-    this._isResponding = true;
+  async *streamResponse(prompt: string, options?: GenerationOptions): AsyncIterableIterator<string> {
+    this.activeResponses++;
+    // Add prompt to transcript
+    const promptEntry: TranscriptEntry = { type: 'prompt', content: prompt };
+    this.transcriptHistory.push(promptEntry);
 
     try {
-      // Add prompt to transcript
-      this.transcriptHistory.push({
-        type: 'prompt',
-        content: prompt,
-      });
-
       // Build context from transcript
       const contextPrompt = this.buildContextPrompt();
 
       // Stream via selected executor (modal: ProcessPerCall or PersistentServer)
       let fullResponse = '';
-      for await (const chunk of this.executor.executeStream('generateStream', { prompt: contextPrompt })) {
+      const parameters = this.generationParameters(contextPrompt, options);
+      for await (const chunk of this.executor.executeStream('generateStream', parameters)) {
         fullResponse += chunk;
         yield chunk;
       }
 
       // Add complete response to transcript
-      this.transcriptHistory.push({
-        type: 'response',
-        content: fullResponse,
-      });
+      this.addResponse(promptEntry, fullResponse);
+    } catch (error) {
+      this.removeEntry(promptEntry);
+      throw error;
     } finally {
-      this._isResponding = false;
+      this.activeResponses--;
     }
+  }
+
+  private generationParameters(prompt: string, options?: GenerationOptions): Record<string, any> {
+    return {
+      prompt,
+      useCase: this.model['useCase'],
+      maxTokens: options?.maximumResponseTokens,
+      temperature: options?.temperature,
+      sampling: options?.sampling,
+    };
+  }
+
+  // Keeps each response next to its own prompt when calls overlap
+  private addResponse(promptEntry: TranscriptEntry, content: string): void {
+    const index = this.transcriptHistory.indexOf(promptEntry) + 1;
+    this.transcriptHistory.splice(index, 0, { type: 'response', content });
+  }
+
+  // A failed turn is dropped so it is not resent with the next prompt
+  private removeEntry(entry: TranscriptEntry): void {
+    this.transcriptHistory.splice(this.transcriptHistory.indexOf(entry), 1);
   }
 
   /**
@@ -426,7 +447,7 @@ export class LanguageModelSession {
    * ```
    */
   async prewarm(): Promise<void> {
-    await executeSwiftCommand('prewarm', {});
+    await executeSwiftCommand('prewarm', { useCase: this.model['useCase'] });
   }
 
   /**
@@ -447,7 +468,10 @@ export class LanguageModelSession {
    * ```
    */
   async prewarmWithPrefix(promptPrefix: string): Promise<void> {
-    await executeSwiftCommand('prewarmWithPrefix', { prefix: promptPrefix });
+    await executeSwiftCommand('prewarmWithPrefix', {
+      prefix: promptPrefix,
+      useCase: this.model['useCase'],
+    });
   }
 
   /**

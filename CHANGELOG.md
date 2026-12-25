@@ -5,6 +5,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- A whole-number `temperature` (0, 1, 2) was dropped, and `sampling` was ignored.
+- `new SystemLanguageModel(UseCase.ContentTagging)` used the default model.
+- `availability` / `isAvailable` always reported "available". They now ask the
+  framework on each read, which runs the Swift executable and blocks briefly;
+  `ModelNotReady` is also reported when the executable cannot be run.
+- Errors from the Swift wrapper surfaced as `Swift process exited with code 1`
+  or, when streaming, as a parse error.
+- A failed turn stayed in the transcript and was resent with the next prompt.
+- Overlapping calls cleared `isResponding` early and interleaved the transcript.
+- Streamed chunks were buffered until generation ended, and leaving the loop
+  early did not stop generation.
+- On sessions with tools: streaming yielded nothing, multibyte text over 4096
+  bytes timed out, a failed request returned empty content, an unclosed session
+  kept Node running, and a socket file could be left in `/tmp`.
+
+### Added
+
+- `streamResponse(prompt, options?)` accepts `GenerationOptions`.
+
+### Changed
+
+- The README no longer says tool calling works: registered tools are not yet
+  handed to the model.
+- Removed outdated status and design notes from the repository root.
+
 ## 0.0.0 — npm scope migration (2026-09-22)
 
 Previously published as `apple-foundation-models`, last unscoped version

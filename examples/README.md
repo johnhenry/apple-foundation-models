@@ -10,18 +10,14 @@ Swift bridge -- nothing here is mocked or simulated.
 | [`instance-based-api.mjs`](./instance-based-api.mjs) | The instance-based API surface (`SystemLanguageModel`, availability checks, use-case-specific models). |
 | [`session-based-api.mjs`](./session-based-api.mjs) | Multi-turn conversations -- context and `Instructions` persist across `session.respond()` calls within one session. |
 | [`advanced-usage.mjs`](./advanced-usage.mjs) | Model discovery, retry-on-failure generation, and troubleshooting output when the platform check or Swift build fails. |
-| [`tools-manual.mjs`](./tools-manual.mjs) | The `Tool`/`ToolOutput` interface and automatic tool-call execution end to end -- the model can invoke a registered tool and receive its result mid-response. |
+| [`tools-manual.mjs`](./tools-manual.mjs) | The `Tool`/`ToolOutput` interface, with tools run by hand: the model cannot call them yet. |
 
 ## Tool support status
 
-Automatic tool execution (a Unix-domain-socket persistent server so the model
-can call registered tools without a new process per call) is **fully
-implemented and covered by `test/tool-end-to-end.test.mjs`**, not in-progress
--- see [`IMPLEMENTATION_COMPLETE.md`](../IMPLEMENTATION_COMPLETE.md) and
-[`TOOL_EXECUTION_ARCHITECTURE.md`](../TOOL_EXECUTION_ARCHITECTURE.md) for the
-design. (`TOOL_MODAL_STATUS.md` in the repo root predates that completion and
-describes an intermediate 90% state; treat `IMPLEMENTATION_COMPLETE.md` as the
-current source of truth if the two ever disagree.)
+The model cannot call registered tools yet: the persistent server for tool
+sessions records their names and descriptions but does not hand them to Apple's
+model. [`TOOL_EXECUTION_ARCHITECTURE.md`](../TOOL_EXECUTION_ARCHITECTURE.md)
+discusses possible designs.
 
 ## Running
 

@@ -1,4 +1,4 @@
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { join, dirname, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { accessSync, constants, existsSync, readFileSync } from 'fs';
@@ -122,8 +122,10 @@ export async function executeSwiftCommand<T = any>(
     let stdout = '';
     let stderr = '';
 
+    // Decode as a stream so a character split across two reads stays intact
+    child.stdout.setEncoding('utf8');
     child.stdout.on('data', (data) => {
-      stdout += data.toString();
+      stdout += data;
     });
 
     child.stderr.on('data', (data) => {
@@ -139,29 +141,60 @@ export async function executeSwiftCommand<T = any>(
         console.error('Swift stderr:', stderr);
       }
 
+      let response: SwiftResponse<T> | undefined;
+      let parseError: unknown;
+      try {
+        response = JSON.parse(stdout);
+      } catch (error) {
+        parseError = error;
+      }
+
+      // The wrapper reports failures on stdout, with or without a non-zero exit
+      if (response && !response.success) {
+        reject(new Error(response.error || 'Unknown error from Swift wrapper'));
+        return;
+      }
+
       if (code !== 0) {
         reject(new Error(`Swift process exited with code ${code}`));
         return;
       }
 
-      try {
-        const response: SwiftResponse<T> = JSON.parse(stdout);
-
-        if (!response.success) {
-          reject(new Error(response.error || 'Unknown error from Swift wrapper'));
-          return;
-        }
-
-        resolve(response.data as T);
-      } catch (error) {
-        reject(new Error(`Failed to parse Swift response: ${error instanceof Error ? error.message : 'Unknown error'}`));
+      if (!response) {
+        reject(new Error(`Failed to parse Swift response: ${parseError instanceof Error ? parseError.message : 'Unknown error'}`));
+        return;
       }
+
+      resolve(response.data as T);
     });
 
     // Write command to stdin and close
+    child.stdin.on('error', () => {}); // reported by 'error' / 'close' above
     child.stdin.write(commandJson + '\n');
     child.stdin.end();
   });
+}
+
+/**
+ * Execute a command and block until it finishes (for synchronous getters).
+ * Returns undefined if the command could not be run or did not succeed.
+ */
+export function executeSwiftCommandSync<T = any>(
+  action: string,
+  parameters?: Record<string, any>
+): T | undefined {
+  const { stdout } = spawnSync(getSwiftExecutablePath(), [], {
+    input: JSON.stringify({ action, parameters: parameters || {} }) + '\n',
+    encoding: 'utf8',
+    timeout: 10000,
+  });
+
+  try {
+    const response: SwiftResponse<T> = JSON.parse(stdout);
+    return response.success ? response.data : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -192,32 +225,53 @@ export async function* executeSwiftStreamCommand(
 
   let stderr = '';
   let buffer = '';
+  let spawnError: Error | undefined;
+
+  // Listen before reading, so neither event can be missed
+  child.on('error', (error) => {
+    spawnError = error;
+  });
+  const closed = new Promise<number | null>((resolve) => {
+    child.on('close', resolve);
+  });
 
   child.stderr.on('data', (data) => {
     stderr += data.toString();
   });
 
   // Write command to stdin and close
+  child.stdin.on('error', () => {}); // reported below
   child.stdin.write(commandJson + '\n');
   child.stdin.end();
 
-  // Process stdout line by line
-  for await (const data of child.stdout) {
-    buffer += data.toString();
+  const parseLine = (line: string): SwiftResponse<{ chunk: string; done: boolean }> => {
+    let response: SwiftResponse<{ chunk: string; done: boolean }>;
+    try {
+      response = JSON.parse(line);
+    } catch (error) {
+      throw new Error(`Failed to parse streaming response: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    }
 
-    // Split by newlines and process complete lines
-    const lines = buffer.split('\n');
-    buffer = lines.pop() || ''; // Keep incomplete line in buffer
+    if (!response.success) {
+      throw new Error(response.error || 'Unknown error from Swift wrapper');
+    }
+    return response;
+  };
 
-    for (const line of lines) {
-      if (!line.trim()) continue;
+  try {
+    // Process stdout line by line
+    child.stdout.setEncoding('utf8');
+    for await (const data of child.stdout) {
+      buffer += data;
 
-      try {
-        const response: SwiftResponse<{ chunk: string; done: boolean }> = JSON.parse(line);
+      // Split by newlines and process complete lines
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || ''; // Keep incomplete line in buffer
 
-        if (!response.success) {
-          throw new Error(response.error || 'Unknown error from Swift wrapper');
-        }
+      for (const line of lines) {
+        if (!line.trim()) continue;
+
+        const response = parseLine(line);
 
         if (response.data?.done) {
           // Stream is complete
@@ -227,34 +281,31 @@ export async function* executeSwiftStreamCommand(
         if (response.data?.chunk) {
           yield response.data.chunk;
         }
-      } catch (error) {
-        throw new Error(`Failed to parse streaming response: ${error instanceof Error ? error.message : 'Unknown error'}`);
       }
     }
-  }
 
-  // Handle any remaining buffer
-  if (buffer.trim()) {
-    try {
-      const response: SwiftResponse<{ chunk: string; done: boolean }> = JSON.parse(buffer);
-      if (!response.success) {
-        throw new Error(response.error || 'Unknown error from Swift wrapper');
-      }
-    } catch (error) {
-      // Ignore parse errors for the final buffer
+    const exitCode = await closed;
+
+    if (spawnError) {
+      throw new Error(`Failed to spawn Swift process: ${spawnError.message}`);
     }
-  }
 
-  // Check for process errors
-  const exitCode = await new Promise<number | null>((resolve) => {
-    child.on('close', resolve);
-  });
+    // A last line without a newline can still carry an error
+    if (buffer.trim()) {
+      parseLine(buffer);
+    }
 
-  if (stderr) {
-    console.error('Swift stderr:', stderr);
-  }
+    if (stderr) {
+      console.error('Swift stderr:', stderr);
+    }
 
-  if (exitCode !== 0) {
-    throw new Error(`Swift process exited with code ${exitCode}`);
+    if (exitCode !== 0) {
+      throw new Error(`Swift process exited with code ${exitCode}`);
+    }
+  } finally {
+    // Stop generating if the consumer left the loop early
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill();
+    }
   }
 }
